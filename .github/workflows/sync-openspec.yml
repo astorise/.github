@@ -21,7 +21,7 @@ jobs:
         run: |
           set -euo pipefail
           PROJECT_NUM=1
-          OWNER="astorise"
+          OWNER="@me"
 
           # 1. Récupérer les IDs du projet et des champs (Status & Progress)
           PROJECT_ID=$(gh project view "$PROJECT_NUM" --owner "$OWNER" --format json --jq '.id')
