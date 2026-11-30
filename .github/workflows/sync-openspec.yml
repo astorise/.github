@@ -23,8 +23,8 @@ jobs:
           PROJECT_NUM=1
           OWNER="astorise"
 
-          # 1. Récupérer le projet, ses champs et ses items via GraphQL (nécessite uniquement le scope `project`)
-          PROJECT_JSON=$(gh api graphql -F owner="$OWNER" -F number="$PROJECT_NUM" -f query='
+          # 1. Récupérer le projet et ses champs via GraphQL (scope `project` uniquement)
+          PROJECT_META=$(gh api graphql -F owner="$OWNER" -F number="$PROJECT_NUM" -f query='
             query($owner: String!, $number: Int!) {
               user(login: $owner) {
                 projectV2(number: $number) {
@@ -45,30 +45,14 @@ jobs:
                       }
                     }
                   }
-                  items(first: 100) {
-                    nodes {
-                      id
-                      content {
-                        ... on DraftIssue {
-                          title
-                        }
-                        ... on Issue {
-                          title
-                        }
-                        ... on PullRequest {
-                          title
-                        }
-                      }
-                    }
-                  }
                 }
               }
             }
           ')
 
-          PROJECT_ID=$(echo "$PROJECT_JSON" | jq -r '.data.user.projectV2.id')
-          STATUS_FIELD_ID=$(echo "$PROJECT_JSON" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .id')
-          PROGRESS_FIELD_ID=$(echo "$PROJECT_JSON" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Progress (%)") | .id')
+          PROJECT_ID=$(echo "$PROJECT_META" | jq -r '.data.user.projectV2.id')
+          STATUS_FIELD_ID=$(echo "$PROJECT_META" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .id')
+          PROGRESS_FIELD_ID=$(echo "$PROJECT_META" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Progress (%)") | .id')
 
           if [ -z "$PROGRESS_FIELD_ID" ]; then
             echo "Creating missing 'Progress (%)' field in Project #$PROJECT_NUM..."
@@ -89,14 +73,49 @@ jobs:
             ' --jq '.data.createProjectV2Field.projectV2Field.id')
           fi
 
-          TODO_ID=$(echo "$PROJECT_JSON" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="todo" or (.name | ascii_downcase)=="backlog" or (.name | ascii_downcase)=="ready") | .id' | head -n1)
-          INPROG_ID=$(echo "$PROJECT_JSON" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="in progress") | .id' | head -n1)
-          DONE_ID=$(echo "$PROJECT_JSON" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="done") | .id' | head -n1)
+          TODO_ID=$(echo "$PROJECT_META" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="todo" or (.name | ascii_downcase)=="backlog" or (.name | ascii_downcase)=="ready") | .id' | head -n1)
+          INPROG_ID=$(echo "$PROJECT_META" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="in progress") | .id' | head -n1)
+          DONE_ID=$(echo "$PROJECT_META" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="done") | .id' | head -n1)
+          ARCHIVED_ID=$(echo "$PROJECT_META" | jq -r '.data.user.projectV2.fields.nodes[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="archived") | .id' | head -n1)
+
+          if [ -z "$ARCHIVED_ID" ]; then
+            ARCHIVED_ID="$DONE_ID"
+          fi
 
           if [ -z "$PROJECT_ID" ] || [ -z "$STATUS_FIELD_ID" ] || [ -z "$TODO_ID" ] || [ -z "$INPROG_ID" ] || [ -z "$DONE_ID" ] || [ -z "$PROGRESS_FIELD_ID" ]; then
             echo "::error::Could not resolve Project #$PROJECT_NUM metadata or field IDs"
             exit 1
           fi
+
+          # 2. Lister TOUS les items existants du board (avec pagination) + leurs valeurs Status & Progress (%)
+          ITEMS_JSON=$(gh api graphql --paginate -F owner="$OWNER" -F number="$PROJECT_NUM" -f query='
+            query($owner: String!, $number: Int!, $endCursor: String) {
+              user(login: $owner) {
+                projectV2(number: $number) {
+                  items(first: 100, after: $endCursor) {
+                    pageInfo {
+                      hasNextPage
+                      endCursor
+                    }
+                    nodes {
+                      id
+                      content {
+                        ... on DraftIssue { title }
+                        ... on Issue { title }
+                        ... on PullRequest { title }
+                      }
+                      status: fieldValueByName(name: "Status") {
+                        ... on ProjectV2ItemFieldSingleSelectValue { optionId }
+                      }
+                      progress: fieldValueByName(name: "Progress (%)") {
+                        ... on ProjectV2ItemFieldNumberValue { number }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ' | jq -s '[.[].data.user.projectV2.items.nodes[]]')
 
           sync_change() {
             local change_dir="$1"
@@ -114,7 +133,7 @@ jobs:
             local percent=0
 
             if [ "$is_archived" = "true" ]; then
-              target_status="$DONE_ID"
+              target_status="$ARCHIVED_ID"
               progress="Archivé"
               percent=100
             elif [ -f "$change_dir/tasks.md" ]; then
@@ -136,11 +155,20 @@ jobs:
             fi
 
             local body="Avancement : **$progress ($percent%)** — [Voir dans le dépôt]($REPO_URL/tree/$REF_NAME/$change_dir)"
-            local item_id
-            item_id=$(echo "$PROJECT_JSON" | jq -r --arg t "$title" '.data.user.projectV2.items.nodes[] | select(.content.title == $t) | .id' | head -n1)
+            local existing
+            existing=$(echo "$ITEMS_JSON" | jq -c --arg t "$title" '[.[] | select(.content.title == $t)][0] // empty')
+
+            local item_id=""
+            local cur_status=""
+            local cur_progress=""
+            if [ -n "$existing" ]; then
+              item_id=$(echo "$existing" | jq -r '.id')
+              cur_status=$(echo "$existing" | jq -r '.status.optionId // ""')
+              cur_progress=$(echo "$existing" | jq -r 'if .progress.number == null then "" else (.progress.number | floor | tostring) end')
+            fi
 
             if [ -z "$item_id" ]; then
-              echo "Creating draft item: $title"
+              echo "Creating draft item: $title ($percent%)"
               item_id=$(gh api graphql -F projectId="$PROJECT_ID" -F title="$title" -F body="$body" -f query='
                 mutation($projectId: ID!, $title: String!, $body: String!) {
                   addProjectV2DraftIssue(input: {
@@ -154,37 +182,39 @@ jobs:
                   }
                 }
               ' --jq '.data.addProjectV2DraftIssue.projectItem.id')
-            else
-              echo "Updating existing item: $title ($item_id)"
             fi
 
-            # Mettre à jour la colonne Status
-            gh api graphql -F projectId="$PROJECT_ID" -F itemId="$item_id" -F fieldId="$STATUS_FIELD_ID" -F optionId="$target_status" -f query='
-              mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
-                updateProjectV2ItemFieldValue(input: {
-                  projectId: $projectId,
-                  itemId: $itemId,
-                  fieldId: $fieldId,
-                  value: { singleSelectOptionId: $optionId }
-                }) {
-                  projectV2Item { id }
+            # Mettre à jour la colonne Status uniquement si elle change
+            if [ "$cur_status" != "$target_status" ]; then
+              gh api graphql -F projectId="$PROJECT_ID" -F itemId="$item_id" -F fieldId="$STATUS_FIELD_ID" -F optionId="$target_status" -f query='
+                mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId,
+                    itemId: $itemId,
+                    fieldId: $fieldId,
+                    value: { singleSelectOptionId: $optionId }
+                  }) {
+                    projectV2Item { id }
+                  }
                 }
-              }
-            ' > /dev/null
+              ' > /dev/null
+            fi
 
-            # Mettre à jour le champ numérique Progress (%)
-            gh api graphql -F projectId="$PROJECT_ID" -F itemId="$item_id" -F fieldId="$PROGRESS_FIELD_ID" -F number="$percent" -f query='
-              mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $number: Float!) {
-                updateProjectV2ItemFieldValue(input: {
-                  projectId: $projectId,
-                  itemId: $itemId,
-                  fieldId: $fieldId,
-                  value: { number: $number }
-                }) {
-                  projectV2Item { id }
+            # Mettre à jour le champ numérique Progress (%) uniquement s'il change
+            if [ "$cur_progress" != "$percent" ]; then
+              gh api graphql -F projectId="$PROJECT_ID" -F itemId="$item_id" -F fieldId="$PROGRESS_FIELD_ID" -F number="$percent" -f query='
+                mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $number: Float!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId,
+                    itemId: $itemId,
+                    fieldId: $fieldId,
+                    value: { number: $number }
+                  }) {
+                    projectV2Item { id }
+                  }
                 }
-              }
-            ' > /dev/null
+              ' > /dev/null
+            fi
           }
 
           # Parcourir les changes actifs
