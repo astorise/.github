@@ -1,0 +1,115 @@
+name: Sync OpenSpec to Project #1
+
+on:
+  workflow_call:
+    secrets:
+      PROJECTS_TOKEN:
+        required: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync changes to GitHub Project
+        env:
+          GH_TOKEN: ${{ secrets.PROJECTS_TOKEN }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PROJECT_NUM=1
+          OWNER="astorise"
+
+          # 1. Récupérer les IDs du projet et des champs (Status & Progress)
+          PROJECT_ID=$(gh project view "$PROJECT_NUM" --owner "$OWNER" --format json --jq '.id')
+          FIELD_JSON=$(gh project field-list "$PROJECT_NUM" --owner "$OWNER" --format json)
+
+          STATUS_FIELD_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Status") | .id')
+          PROGRESS_FIELD_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Progress (%)") | .id')
+
+          TODO_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="todo" or (.name | ascii_downcase)=="backlog" or (.name | ascii_downcase)=="ready") | .id' | head -n1)
+          INPROG_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="in progress") | .id' | head -n1)
+          DONE_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="done") | .id' | head -n1)
+
+          if [ -z "$STATUS_FIELD_ID" ] || [ -z "$TODO_ID" ] || [ -z "$INPROG_ID" ] || [ -z "$DONE_ID" ]; then
+            echo "::error::Could not resolve Status field or option IDs in Project #$PROJECT_NUM"
+            exit 1
+          fi
+
+          if [ -z "$PROGRESS_FIELD_ID" ]; then
+            echo "::error::Field 'Progress (%)' (NUMBER) not found in Project #$PROJECT_NUM. Create it with: gh project field-create $PROJECT_NUM --owner $OWNER --name 'Progress (%)' --data-type NUMBER"
+            exit 1
+          fi
+
+          # 2. Lister les items existants du board
+          ITEMS_JSON=$(gh project item-list "$PROJECT_NUM" --owner "$OWNER" --limit 200 --format json)
+
+          sync_change() {
+            local change_dir="$1"
+            local is_archived="$2"
+            local name
+            name=$(basename "$change_dir")
+
+            if [ "$is_archived" = "true" ]; then
+              name="${name#????-??-??-}"
+            fi
+
+            local title="[$REPO_NAME] $name"
+            local target_status="$TODO_ID"
+            local progress="0/0"
+            local percent=0
+
+            if [ "$is_archived" = "true" ]; then
+              target_status="$DONE_ID"
+              progress="Archivé"
+              percent=100
+            elif [ -f "$change_dir/tasks.md" ]; then
+              local done_cnt todo_cnt total
+              done_cnt=$(grep -cE '^\s*-\s*\[[xX]\]' "$change_dir/tasks.md" || true)
+              todo_cnt=$(grep -cE '^\s*-\s*\[\s\]' "$change_dir/tasks.md" || true)
+              total=$((done_cnt + todo_cnt))
+              progress="$done_cnt/$total tâches"
+
+              if [ "$total" -gt 0 ]; then
+                percent=$((done_cnt * 100 / total))
+              fi
+
+              if [ "$total" -gt 0 ] && [ "$done_cnt" -eq "$total" ]; then
+                target_status="$DONE_ID"
+              elif [ "$done_cnt" -gt 0 ]; then
+                target_status="$INPROG_ID"
+              fi
+            fi
+
+            local body="Avancement : **$progress ($percent%)** — [Voir dans le dépôt]($REPO_URL/tree/$REF_NAME/$change_dir)"
+            local item_id
+            item_id=$(echo "$ITEMS_JSON" | jq -r --arg t "$title" '.items[] | select(.title == $t) | .id' | head -n1)
+
+            if [ -z "$item_id" ]; then
+              item_id=$(gh project item-create "$PROJECT_NUM" --owner "$OWNER" --title "$title" --body "$body" --format json --jq '.id')
+            fi
+
+            # Mettre à jour la colonne Status
+            gh project item-edit --project-id "$PROJECT_ID" --id "$item_id" \
+              --field-id "$STATUS_FIELD_ID" --single-select-option-id "$target_status"
+
+            # Mettre à jour le champ numérique Progress (%)
+            gh project item-edit --project-id "$PROJECT_ID" --id "$item_id" \
+              --field-id "$PROGRESS_FIELD_ID" --number "$percent"
+          }
+
+          # Parcourir les changes actifs
+          for dir in openspec/changes/*/; do
+            [ -d "$dir" ] || continue
+            [ "$(basename "$dir")" = "archive" ] && continue
+            sync_change "${dir%/}" "false"
+          done
+
+          # Parcourir les changes archivés
+          for dir in openspec/changes/archive/*/; do
+            [ -d "$dir" ] || continue
+            sync_change "${dir%/}" "true"
+          done
