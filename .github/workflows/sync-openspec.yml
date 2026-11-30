@@ -30,17 +30,17 @@ jobs:
           STATUS_FIELD_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Status") | .id')
           PROGRESS_FIELD_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Progress (%)") | .id')
 
+          if [ -z "$PROGRESS_FIELD_ID" ]; then
+            echo "Creating missing 'Progress (%)' field in Project #$PROJECT_NUM..."
+            PROGRESS_FIELD_ID=$(gh project field-create "$PROJECT_NUM" --owner "$OWNER" --name "Progress (%)" --data-type NUMBER --format json --jq '.id')
+          fi
+
           TODO_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="todo" or (.name | ascii_downcase)=="backlog" or (.name | ascii_downcase)=="ready") | .id' | head -n1)
           INPROG_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="in progress") | .id' | head -n1)
           DONE_ID=$(echo "$FIELD_JSON" | jq -r '.fields[] | select(.name=="Status") | .options[] | select((.name | ascii_downcase)=="done") | .id' | head -n1)
 
           if [ -z "$STATUS_FIELD_ID" ] || [ -z "$TODO_ID" ] || [ -z "$INPROG_ID" ] || [ -z "$DONE_ID" ]; then
             echo "::error::Could not resolve Status field or option IDs in Project #$PROJECT_NUM"
-            exit 1
-          fi
-
-          if [ -z "$PROGRESS_FIELD_ID" ]; then
-            echo "::error::Field 'Progress (%)' (NUMBER) not found in Project #$PROJECT_NUM. Create it with: gh project field-create $PROJECT_NUM --owner $OWNER --name 'Progress (%)' --data-type NUMBER"
             exit 1
           fi
 
