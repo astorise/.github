@@ -169,7 +169,7 @@ jobs:
 
             if [ -z "$item_id" ]; then
               echo "Creating draft item: $title ($percent%)"
-              item_id=$(gh api graphql -F projectId="$PROJECT_ID" -F title="$title" -F body="$body" -f query='
+              item_id=$(gh api graphql -f projectId="$PROJECT_ID" -f title="$title" -f body="$body" -f query='
                 mutation($projectId: ID!, $title: String!, $body: String!) {
                   addProjectV2DraftIssue(input: {
                     projectId: $projectId,
@@ -186,7 +186,7 @@ jobs:
 
             # Mettre à jour la colonne Status uniquement si elle change
             if [ "$cur_status" != "$target_status" ]; then
-              gh api graphql -F projectId="$PROJECT_ID" -F itemId="$item_id" -F fieldId="$STATUS_FIELD_ID" -F optionId="$target_status" -f query='
+              gh api graphql -f projectId="$PROJECT_ID" -f itemId="$item_id" -f fieldId="$STATUS_FIELD_ID" -f optionId="$target_status" -f query='
                 mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
                   updateProjectV2ItemFieldValue(input: {
                     projectId: $projectId,
@@ -202,7 +202,7 @@ jobs:
 
             # Mettre à jour le champ numérique Progress (%) uniquement s'il change
             if [ "$cur_progress" != "$percent" ]; then
-              gh api graphql -F projectId="$PROJECT_ID" -F itemId="$item_id" -F fieldId="$PROGRESS_FIELD_ID" -F number="$percent" -f query='
+              gh api graphql -f projectId="$PROJECT_ID" -f itemId="$item_id" -f fieldId="$PROGRESS_FIELD_ID" -F number="$percent" -f query='
                 mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $number: Float!) {
                   updateProjectV2ItemFieldValue(input: {
                     projectId: $projectId,
